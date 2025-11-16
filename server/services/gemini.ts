@@ -10,6 +10,27 @@ function getAiClient(): GoogleGenAI {
   return new GoogleGenAI({ apiKey });
 }
 
+function isTransientError(err: unknown): boolean {
+  const e = err as any;
+  const msg = typeof e?.message === "string" ? e.message.toLowerCase() : "";
+  const status = e?.status || e?.code || e?.error?.code;
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    msg.includes("overloaded") ||
+    msg.includes("unavailable") ||
+    msg.includes("timeout") ||
+    msg.includes("try again later")
+  );
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function analyzeSafetyImage(imageBuffer: Buffer): Promise<SafetyAnalysis> {
   try {
     if (!process.env.GEMINI_API_KEY) {
@@ -61,121 +82,151 @@ Respond with JSON in this exact format:
       "Analyze this worker selfie for workplace safety compliance and fitness for duty assessment.",
     ];
 
-    const response = await getAiClient().models.generateContent({
-      model: "gemini-2.5-pro",
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: "object",
-          properties: {
-            overallStatus: { 
-              type: "string",
-              enum: ["passed", "flagged"]
-            },
-            confidence: { 
-              type: "number",
-              minimum: 0,
-              maximum: 100
-            },
-            criteria: {
+    // Retry with exponential backoff for transient errors (e.g., 503 overloaded)
+    let lastErr: unknown;
+    const preferredModel = process.env.GEMINI_MODEL || "gemini-2.5-pro";
+    const fallbackModel = process.env.GEMINI_FALLBACK_MODEL || "gemini-2.5-flash";
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const modelToUse = attempt === 3 ? fallbackModel : preferredModel;
+        const response = await getAiClient().models.generateContent({
+          model: modelToUse,
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: "application/json",
+            responseSchema: {
               type: "object",
               properties: {
-                eyeMovement: {
+                overallStatus: { 
+                  type: "string",
+                  enum: ["passed", "flagged"]
+                },
+                confidence: { 
+                  type: "number",
+                  minimum: 0,
+                  maximum: 100
+                },
+                criteria: {
                   type: "object",
                   properties: {
-                    score: { type: "number" },
-                    status: { type: "string", enum: ["normal", "abnormal"] }
+                    eyeMovement: {
+                      type: "object",
+                      properties: {
+                        score: { type: "number" },
+                        status: { type: "string", enum: ["normal", "abnormal"] }
+                      },
+                      required: ["score", "status"]
+                    },
+                    facialExpression: {
+                      type: "object", 
+                      properties: {
+                        score: { type: "number" },
+                        status: { type: "string", enum: ["normal", "abnormal"] }
+                      },
+                      required: ["score", "status"]
+                    },
+                    headPosition: {
+                      type: "object",
+                      properties: {
+                        score: { type: "number" },
+                        status: { type: "string", enum: ["stable", "unstable"] }
+                      },
+                      required: ["score", "status"]
+                    },
+                    skinColor: {
+                      type: "object",
+                      properties: {
+                        score: { type: "number" },
+                        status: { type: "string", enum: ["normal", "abnormal"] }
+                      },
+                      required: ["score", "status"]
+                    }
                   },
-                  required: ["score", "status"]
+                  required: ["eyeMovement", "facialExpression", "headPosition", "skinColor"]
                 },
-                facialExpression: {
-                  type: "object", 
-                  properties: {
-                    score: { type: "number" },
-                    status: { type: "string", enum: ["normal", "abnormal"] }
-                  },
-                  required: ["score", "status"]
+                detectedIssues: {
+                  type: "array",
+                  items: { type: "string" }
                 },
-                headPosition: {
-                  type: "object",
-                  properties: {
-                    score: { type: "number" },
-                    status: { type: "string", enum: ["stable", "unstable"] }
-                  },
-                  required: ["score", "status"]
+                riskLevel: {
+                  type: "string",
+                  enum: ["low", "medium", "high"]
                 },
-                skinColor: {
-                  type: "object",
-                  properties: {
-                    score: { type: "number" },
-                    status: { type: "string", enum: ["normal", "abnormal"] }
-                  },
-                  required: ["score", "status"]
+                recommendations: {
+                  type: "array", 
+                  items: { type: "string" }
                 }
               },
-              required: ["eyeMovement", "facialExpression", "headPosition", "skinColor"]
+              required: ["overallStatus", "confidence", "criteria", "detectedIssues", "riskLevel", "recommendations"]
             },
-            detectedIssues: {
-              type: "array",
-              items: { type: "string" }
-            },
-            riskLevel: {
-              type: "string",
-              enum: ["low", "medium", "high"]
-            },
-            recommendations: {
-              type: "array", 
-              items: { type: "string" }
-            }
           },
-          required: ["overallStatus", "confidence", "criteria", "detectedIssues", "riskLevel", "recommendations"]
-        },
-      },
-      contents: contents,
-    });
+          contents: contents,
+        });
 
-    const rawJson = response.text;
+        const rawJson = response.text;
 
-    if (!rawJson) {
-      throw new Error("Empty response from Gemini AI model");
-    }
+        if (!rawJson) {
+          throw new Error("Empty response from Gemini AI model");
+        }
 
-    console.log(`Gemini AI Analysis Result: ${rawJson}`);
+        console.log(`Gemini AI Analysis Result: ${rawJson}`);
 
-    try {
-      const analysis: SafetyAnalysis = JSON.parse(rawJson);
-      
-      // Validate the response structure
-      if (!analysis.overallStatus || !analysis.criteria || typeof analysis.confidence !== 'number') {
-        throw new Error("Invalid response structure from Gemini AI");
+        try {
+          const analysis: SafetyAnalysis = JSON.parse(rawJson);
+          
+          // Validate the response structure
+          if (!analysis.overallStatus || !analysis.criteria || typeof analysis.confidence !== 'number') {
+            throw new Error("Invalid response structure from Gemini AI");
+          }
+
+          // Ensure confidence is within valid range
+          analysis.confidence = Math.max(0, Math.min(100, analysis.confidence));
+
+          return analysis;
+        } catch (parseError) {
+          console.error("Failed to parse Gemini AI response:", parseError);
+          throw new Error("Invalid JSON response from Gemini AI model");
+        }
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 3 && isTransientError(err)) {
+          const delay = 500 * Math.pow(3, attempt - 1); // 500ms, 1500ms
+          console.warn(`Gemini call failed (attempt ${attempt}). Retrying in ${delay}ms...`, err);
+          await sleep(delay);
+          continue;
+        }
+        throw err;
       }
-
-      // Ensure confidence is within valid range
-      analysis.confidence = Math.max(0, Math.min(100, analysis.confidence));
-
-      return analysis;
-    } catch (parseError) {
-      console.error("Failed to parse Gemini AI response:", parseError);
-      throw new Error("Invalid JSON response from Gemini AI model");
     }
 
+    // Should not reach here
+    throw lastErr instanceof Error ? lastErr : new Error("Unknown error during Gemini analysis");
   } catch (error) {
     console.error("Gemini AI analysis failed:", error);
     
-    if (error instanceof Error) {
-      // Re-throw with more context for specific error types
-      if (error.message.includes("API key")) {
-        throw new Error("Gemini API key is invalid or not configured. Please check your API key configuration.");
-      } else if (error.message.includes("quota")) {
-        throw new Error("Gemini API quota exceeded. Please check your API usage limits.");
-      } else if (error.message.includes("permission")) {
-        throw new Error("Gemini API permission denied. Please verify your API key has the required permissions.");
-      }
+    const msg = error instanceof Error ? error.message : String(error);
+
+    // Normalize common error scenarios with clearer messages
+    if (msg.toLowerCase().includes("api key")) {
+      throw new Error("Gemini API key is invalid or not configured. Please verify GEMINI_API_KEY in your environment.");
+    }
+    if (msg.toLowerCase().includes("quota")) {
+      throw new Error("Gemini API quota exceeded. Please check your API usage limits.");
+    }
+    if (msg.toLowerCase().includes("permission")) {
+      throw new Error("Gemini API permission denied. Please verify your API key has the required permissions.");
+    }
+    if (isTransientError(error)) {
+      const status = (error as any)?.status || 503;
+      const reason = (error as any)?.error?.message || msg;
+      const overloadMsg = reason || "AI service is temporarily unavailable. Please try again.";
+      const e = new Error(`Service temporarily unavailable: ${overloadMsg}`);
+      (e as any).status = status;
+      throw e;
     }
 
     // Fallback error for any other issues
-    throw new Error(`Workplace safety analysis failed: ${error instanceof Error ? error.message : 'Unknown error occurred'}`);
+    throw new Error(`Workplace safety analysis failed: ${msg}`);
   }
 }
 
