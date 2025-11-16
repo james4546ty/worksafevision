@@ -43,7 +43,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
         analysis = await analyzeSafetyImage(req.file.buffer);
       } catch (error) {
         console.error('Gemini analysis failed:', error);
-        return res.status(500).json({ message: 'AI analysis failed. Please check your API configuration.' });
+        const status = (error as any)?.status || 503;
+        const message =
+          (error as any)?.message?.includes("temporarily unavailable")
+            ? "AI service is temporarily unavailable. Please try again in a moment."
+            : (error as any)?.message || "AI analysis failed.";
+        return res.status(status >= 400 && status < 600 ? status : 500).json({ message });
       }
 
       // Create assessment record

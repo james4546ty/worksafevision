@@ -40,6 +40,15 @@ app.use((req, res, next) => {
   next();
 });
 
+// Quick sanity log for critical env presence without leaking secrets
+const hasGeminiKey = !!process.env.GEMINI_API_KEY;
+if (!hasGeminiKey) {
+  log("GEMINI_API_KEY is NOT set. AI analysis endpoints will fail.", "express");
+} else {
+  const tail = process.env.GEMINI_API_KEY!.slice(-4);
+  log(`GEMINI_API_KEY detected (ending with ****${tail}).`, "express");
+}
+
 (async () => {
   const server = await registerRoutes(app);
 
